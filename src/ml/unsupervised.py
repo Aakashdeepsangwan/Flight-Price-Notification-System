@@ -1,6 +1,6 @@
 """Phase 1 — unsupervised models (no Buy/Wait labels needed).
 
-    K-Means           groups routes by how their prices move (stable ... volatile)
+    K-Means           groups routes by how their prices move (stable / volatile)
     Isolation Forest  scores each trip's price in a round against its own
                       recent history and its route; flags unusual drops
     DBSCAN            flags trips whose whole price sequence behaves unlike
@@ -38,7 +38,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OUT_DIR = Path("models/phase1")
 
-ROUTE_FEATURES = ["change_rate", "move_size", "volatility", "trend_pct_per_day", "date_spread"]
+# K-Means input: the three columns that answer "does this route's price jump around?"
+ROUTE_FEATURES = ["change_rate", "move_size", "volatility"]
+# Also made by route_behaviour() but kept out of K-Means: trend is the direction prices go
+# (up or down, not how jumpy), and date_spread is how much flight dates differ in price
+# (a calendar effect; correlation with the three above is about 0). Mixing them in pulled the
+# groups toward questions other than stable vs volatile. Later models can use them directly.
+ROUTE_CONTEXT = ["trend_pct_per_day", "date_spread"]
+DEFAULT_K = 2  # stable / volatile. "Seasonal" needs a seasonal feature and more than one season of data.
 ANOMALY_FEATURES = ["log_vs_trip_7d", "log_chg_prev", "log_vs_route"]
 TRIP_FEATURES = ["rel_level", "volatility", "change_rate", "total_change", "max_drop"]
 
@@ -82,6 +89,9 @@ def route_behaviour(features: pd.DataFrame) -> pd.DataFrame:
         volatility          how often and how big the changes are?
         trend_pct_per_day   average daily % change of the same trips (ignores trips coming and going)
         date_spread         date spread shows us how prices differ among dates (eg day 1, day2, day 3 - the days you fly = departure_date)
+
+    K-Means uses only the first three (ROUTE_FEATURES). trend_pct_per_day and date_spread
+    (ROUTE_CONTEXT) are kept in the table for later models.
     """
     df = features.copy()
     df["prev_round_at"] = df.groupby(TRIP_KEY, sort=False)["round_at"].shift()
@@ -115,16 +125,22 @@ def route_behaviour(features: pd.DataFrame) -> pd.DataFrame:
 
 def cluster_routes(
     routes: pd.DataFrame,
-    k: int | None = None,
+    k: int | None = DEFAULT_K,
     k_range: range = range(2, 7),
     min_steps: int = 50,
     random_state: int = 0,
 ) -> tuple[pd.DataFrame, Pipeline | None, pd.DataFrame]:
-    """Cluster routes on their price-movement stats.
+    """Cluster routes on ROUTE_FEATURES (how often, how much, and how widely prices move).
 
-    Routes with fewer than `min_steps` round-to-round observations are left
-    unclustered (`cluster = -1`, name "too_little_data"). If `k` is None it
-    is chosen by the best silhouette score in `k_range`.
+    The default K=2 names the groups "stable" and "volatile". Routes with fewer than
+    `min_steps` round-to-round observations are left unclustered (`cluster = -1`, name
+    "too_little_data"). `k=None` picks K by the best silhouette score in `k_range`.
+    The k-selection table (inertia and silhouette for each K in `k_range`) is made
+    either way, so K can be re-checked as data grows.
+
+    On data to Nov 25, 2026 the routes did not form separate groups (no better than one
+    cloud of points with the same shape), so the label is a cut along a calm-to-jumpy
+    scale. Routes near the cut can switch groups as data comes in.
 
     Returns (routes with cluster columns, fitted scaler+KMeans, k-selection table).
     """
@@ -158,8 +174,12 @@ def cluster_routes(
 
 
 def _name_clusters(clustered: pd.DataFrame) -> dict[int, str]:
-    """Name clusters from calmest to most volatile by their average movement."""
-    movement = clustered[["change_rate", "move_size", "volatility"]]
+    """Name clusters from calmest to most volatile by their average movement.
+
+    Names come from the groups' values, not the cluster numbers, because K-Means numbers
+    its groups in no fixed order.
+    """
+    movement = clustered[ROUTE_FEATURES]
     movement = (movement - movement.mean()) / movement.std(ddof=0).replace(0, 1)
     order = movement.mean(axis=1).groupby(clustered["cluster"]).mean().sort_values().index.tolist()
     if len(order) == 2:
@@ -292,7 +312,7 @@ def find_trip_outliers(
 def run_phase1(
     runs_log: Path = DEFAULT_RUNS_LOG,
     out_dir: Path = DEFAULT_OUT_DIR,
-    k: int | None = None,
+    k: int | None = DEFAULT_K,
     contamination: float = 0.05,
     eps: float | None = None,
     min_trip_rounds: int = 6,
@@ -407,7 +427,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 1 unsupervised models")
     parser.add_argument("--runs-log", type=Path, default=DEFAULT_RUNS_LOG)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--k", type=int, default=None, help="K-Means clusters (default: best silhouette)")
+    parser.add_argument("--k", type=int, default=DEFAULT_K, help="K-Means clusters (default: 2, stable / volatile)")
     parser.add_argument("--contamination", type=float, default=0.05, help="Isolation Forest expected anomaly share")
     parser.add_argument("--eps", type=float, default=None, help="DBSCAN eps (default: k-distance knee)")
     parser.add_argument("--min-trip-rounds", type=int, default=6, help="DBSCAN: rounds a trip needs to be included")
