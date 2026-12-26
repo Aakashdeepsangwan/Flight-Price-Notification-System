@@ -392,6 +392,19 @@ def _in_windows(days: pd.Series, windows: list[tuple[str, str]]) -> pd.Series:
 # ------------------------------------------------------------------------ Model table
 
 
+
+""" 
+A linear model treates every number as an amount - Learn one weigtht per column (w1x1 + w2x2 + ..)
+if AC = 1 UA = 15, it assumes UA is 15x "more airline" than AC  ---> so we have to one column for each airlines 
+AS A RESULT THE NUMBER OF FEATURES IN THE LINEAR MODEL ARE ALOT 
+
+Tree Models don't have this problem 
+- Tree never multipliplies a columns by a weight
+- Only takes yes/no question about it
+
+
+"""
+
 def model_matrix(features: pd.DataFrame, kind: str = "tree") -> pd.DataFrame:
     """The model table: only the columns a model learns from, as numbers, with no empty cells.
 
