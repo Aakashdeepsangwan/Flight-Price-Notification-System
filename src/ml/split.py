@@ -35,6 +35,10 @@ was finished before its test week, as a model retrained every week would:
 
 All sides keep the feature table's index, so `model_matrix(train)` and `model_matrix(test)`
 link back to their trips, and all have the same columns.
+
+Cross Validation Split Types : 
+1) Time_Split
+2) walk_forward_folds
 """
 
 from __future__ import annotations

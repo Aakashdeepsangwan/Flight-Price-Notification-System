@@ -1,4 +1,9 @@
-"""Phase 2, Buy/Wait: two simple rules and the first two models, scored walk-forward.
+"""Phase 2, supervised models, scored walk-forward. Two questions, each with its own methods:
+
+    Buy or Wait?                  METHODS        -> evaluate_buy_wait -> compare_methods
+    What will the price be?       PRICE_METHODS  -> evaluate_price    -> compare_prices
+
+BUY OR WAIT: two simple rules and two models.
 
     METHODS                   the 4 ways to say how likely a check is to be a Wait
     evaluate_buy_wait(table)  -> one line per (method, test week): how well it found the Waits
@@ -33,6 +38,29 @@ How each method is graded in each test week (split.walk_forward_folds):
     recall_top      of all the real Waits, the share caught in that top 10%
 
 Keep a model only if it beats "always Buy" in every week, and ideally the route price rule too.
+
+THE PRICE: one simple rule and two models.
+
+    PRICE_METHODS             the 3 ways to predict future_min_price, the cheapest price of the
+                              same trip in the next 7 days (targets.py)
+    evaluate_price(table)     -> one line per (method, test week): how many dollars it was off
+    compare_prices(results)   -> one line per method: the error in every week, and how often it won
+
+    no change             the price stays what it is today: the rule every model must beat
+    Ridge                 model_matrix(kind="linear"), scaled: the simple model (ML_STRUCTURE.md 3A)
+    XGBoost               model_matrix(kind="tree"): the main price model in the plan (3D)
+
+The models learn the change, log(future_min_price / price), not the dollars: a $30 fall is big
+on a $200 flight and small on a $2,000 one, and the model table has no price column. The
+predicted price is then today's price * e^change.
+
+Only checks with a later price are used (future_checks > 0); the others have no future_min_price.
+
+    mae             average dollars off. The main score; lower is better.
+    rmse            like mae, but big misses count more
+
+On data to Dec 29, 2026, neither model beat "no change" on average (mae $17.10; XGBoost $17.82,
+Ridge $28.21), because for 68% of these checks the cheapest later price is exactly today's price.
 """
 
 from __future__ import annotations
@@ -42,7 +70,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -57,8 +85,10 @@ RANDOM_STATE = 0                        # same Random Forest every run
 
 ALWAYS_BUY = "always Buy"
 ROUTE_RULE = "route price rule"
+NO_CHANGE = "no change"
 
-# A method: (train rows with answers, test rows without) -> one Wait score per test row.
+# A method: (train rows with answers, test rows without) -> one number per test row:
+# a Wait score for METHODS, a predicted price in dollars for PRICE_METHODS.
 Method = Callable[[pd.DataFrame, pd.DataFrame], np.ndarray]
 
 
@@ -72,7 +102,7 @@ def is_wait(table: pd.DataFrame) -> np.ndarray:
     return (table["buy"] == 0).to_numpy()
 
 
-# ------------------------------------------------------------------ the 4 methods
+# ------------------------------------------------------ Buy or Wait: the 4 methods
 
 
 def always_buy(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
@@ -107,7 +137,7 @@ METHODS: dict[str, Method] = {
 }
 
 
-# ------------------------------------------------------------------ grading
+# --------------------------------------------------------- Buy or Wait: grading
 
 
 def score_wait(y_wait: np.ndarray, scores: np.ndarray, top_share: float = TOP_SHARE) -> dict[str, float]:
@@ -195,3 +225,122 @@ def _wait_probability(model, X: pd.DataFrame) -> np.ndarray:
     if True not in classes:
         return np.zeros(len(X))
     return model.predict_proba(X)[:, classes.index(True)]
+
+
+# --------------------------------------------------------- the price: the 3 methods
+
+
+def has_future_price(table: pd.DataFrame) -> np.ndarray:
+    """True where at least one later price counted, so future_min_price is known."""
+    return table["future_checks"].gt(0).fillna(False).to_numpy(dtype=bool)
+
+
+def price_change(table: pd.DataFrame) -> np.ndarray:
+    """The answer the price models learn: log(future_min_price / price). 0 = no change, -0.05 = about 5% cheaper."""
+    return np.log(table["future_min_price"] / table["price"]).to_numpy(dtype=float)
+
+
+def no_change(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
+    """The cheapest price of the next 7 days will be today's price."""
+    return test["price"].to_numpy(dtype=float)
+
+
+def ridge(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
+    """Ridge on the linear model table, scaled inside the pipeline. alpha is the penalty on big weights."""
+    model = make_pipeline(StandardScaler(), Ridge(alpha=1.0))
+    model.fit(model_matrix(train, kind="linear"), price_change(train))
+    return _to_dollars(test, model.predict(model_matrix(test, kind="linear")))
+
+
+def xgboost(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
+    """XGBoost on the tree model table.
+
+    objective="reg:absoluteerror" makes it learn to be few dollars off on average, which is how
+    it is graded (mae). The default (squared error) is pulled around by the few very big moves.
+    """
+    # Imported here so the rest of this file works without it. On a Mac: brew install libomp
+    from xgboost import XGBRegressor
+
+    model = XGBRegressor(
+        objective="reg:absoluteerror",
+        n_estimators=300,      # trees, built one after another
+        learning_rate=0.05,    # how much of each tree is added
+        max_depth=4,           # questions in a row per tree
+        min_child_weight=20,   # like min_samples_leaf in the Random Forest
+        subsample=0.8,         # each tree sees 80% of the rows
+        n_jobs=-1,
+        random_state=RANDOM_STATE,
+    )
+    model.fit(model_matrix(train, kind="tree"), price_change(train))
+    return _to_dollars(test, model.predict(model_matrix(test, kind="tree")))
+
+
+PRICE_METHODS: dict[str, Method] = {
+    NO_CHANGE: no_change,
+    "Ridge": ridge,
+    "XGBoost": xgboost,
+}
+
+
+def _to_dollars(table: pd.DataFrame, change: np.ndarray) -> np.ndarray:
+    """Turn a predicted log change back into a price."""
+    return table["price"].to_numpy(dtype=float) * np.exp(np.asarray(change, dtype=float))
+
+
+# ----------------------------------------------------------- the price: grading
+
+
+def score_price(actual: np.ndarray, predicted: np.ndarray) -> dict[str, float]:
+    """How many dollars the predictions were off: mae and rmse (see the module docstring)."""
+    actual = np.asarray(actual, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+    if actual.shape != predicted.shape:
+        raise ValueError(f"{len(actual)} answers but {len(predicted)} predictions")
+    error = predicted - actual
+    return {"mae": np.abs(error).mean(), "rmse": np.sqrt((error**2).mean())}
+
+
+def evaluate_price(
+    table: pd.DataFrame,
+    methods: dict[str, Method] | None = None,
+    folds: list[tuple[pd.DataFrame, pd.DataFrame]] | None = None,
+) -> pd.DataFrame:
+    """Train and grade every price method on every walk-forward fold.
+
+    Works like evaluate_buy_wait, with the same folds. Rows without a later price are left out
+    of both sides after the folds are made. Returns one line per (method, fold), in fold order.
+    """
+    methods = PRICE_METHODS if methods is None else methods
+    folds = walk_forward_folds(table) if folds is None else folds
+    rows = []
+    for number, (train, test) in enumerate(folds, start=1):
+        train, test = train[has_future_price(train)], test[has_future_price(test)]
+        if train.empty or test.empty:
+            raise ValueError(f"Fold {number} has no rows with a later price in train or test")
+        answers_hidden = test.drop(columns=TARGET_COLUMNS, errors="ignore")
+        for name, method in methods.items():
+            rows.append({
+                "method": name,
+                "fold": number,
+                "test_first": test["round_at"].min(),
+                "test_last": test["round_at"].max(),
+                "test_rows": len(test),
+                **score_price(test["future_min_price"], method(train, answers_hidden)),
+            })
+    return pd.DataFrame(rows)
+
+
+def compare_prices(results: pd.DataFrame, score: str = "mae") -> pd.DataFrame:
+    """One line per method: `score` ("mae" or "rmse") in each fold, the average, and the folds it won.
+
+    Lower is better. "beats no change" = "2/5" means a smaller error than no change in 2 of 5 test weeks.
+    """
+    order = list(dict.fromkeys(results["method"]))
+    errors = results.pivot(index="method", columns="fold", values=score).loc[order]
+    errors.columns = [f"fold {fold}" for fold in errors.columns]
+    table = errors.copy()
+    table["mean"] = errors.mean(axis=1)
+    if NO_CHANGE in errors.index:
+        wins = errors.lt(errors.loc[NO_CHANGE], axis=1).sum(axis=1)
+        table[f"beats {NO_CHANGE}"] = [f"{w}/{errors.shape[1]}" for w in wins]
+    return table
