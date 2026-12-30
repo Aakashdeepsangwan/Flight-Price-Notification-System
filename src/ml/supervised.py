@@ -93,8 +93,8 @@ def logistic_regression(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
 
 
 def random_forest(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
-    """Random Forest on the tree model table. min_samples_leaf=20 stops trees memorising single trips."""
-    model = RandomForestClassifier(n_estimators=300, min_samples_leaf=20, n_jobs=-1, random_state=RANDOM_STATE)
+    """Random Forest on the tree model table. min_samples_leaf=500 stops trees memorising single trips."""
+    model = RandomForestClassifier(n_estimators=300, min_samples_leaf=500, max_depth=5, n_jobs=-1, random_state=RANDOM_STATE)
     model.fit(model_matrix(train, kind="tree"), is_wait(train))
     return _wait_probability(model, model_matrix(test, kind="tree"))
 
