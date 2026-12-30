@@ -41,8 +41,8 @@ Keep a model only if it beats "always Buy" in every week, and ideally the route 
 
 THE PRICE: one simple rule and two models.
 
-    PRICE_METHODS             the 3 ways to predict future_min_price, the cheapest price of the
-                              same trip in the next 7 days (targets.py)
+    PRICE_METHODS             the 3 ways to predict future_min_price, the cheapest NEW price of the
+                              same trip in the next 7 days (targets.add_new_prices)
     evaluate_price(table)     -> one line per (method, test week): how many dollars it was off
     compare_prices(results)   -> one line per method: the error in every week, and how often it won
 
@@ -54,13 +54,21 @@ The models learn the change, log(future_min_price / price), not the dollars: a $
 on a $200 flight and small on a $2,000 one, and the model table has no price column. The
 predicted price is then today's price * e^change.
 
-Only checks with a later price are used (future_checks > 0); the others have no future_min_price.
+The API often returns the same old price again (same found_at), so repeats need special care
+(overview/problem.md):
+
+    train    checks with any later price, but only 1 row from every K repeats of the same price
+             (keep_one_of_k). K is set per model in REPEATS_K: 7 for Ridge, and 1 (keep all)
+             for XGBoost, which got worse with fewer rows.
+    test     only checks where a new price really came. Never thinned, so every method and
+             every K is graded on the same rows.
 
     mae             average dollars off. The main score; lower is better.
     rmse            like mae, but big misses count more
 
-On data to Dec 29, 2026, neither model beat "no change" on average (mae $17.10; XGBoost $17.82,
-Ridge $28.21), because for 68% of these checks the cheapest later price is exactly today's price.
+On data to Dec 30, 2026 (mae): no change $55.45, Ridge $55.24 (better in 3 of 5 weeks),
+XGBoost $54.54 (5 of 5). Ridge is a tie, not a win. Don't compare these with the older $17-28
+scores: those were also graded on repeated prices, which are easy to guess.
 """
 
 from __future__ import annotations
@@ -75,8 +83,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from src.analysis.features import NO_HISTORY_FILL, model_matrix
-from src.analysis.targets import TARGET_COLUMNS
+from src.analysis.features import NO_HISTORY_FILL, TRIP_KEY, model_matrix
+from src.analysis.targets import NEW_PRICE_COLUMN, TARGET_COLUMNS, add_new_prices
 from src.ml.split import walk_forward_folds
 
 RULE_COLUMN = "price_vs_route_avg_30d"  # the route price rule's one column
@@ -235,6 +243,18 @@ def has_future_price(table: pd.DataFrame) -> np.ndarray:
     return table["future_checks"].gt(0).fillna(False).to_numpy(dtype=bool)
 
 
+def keep_one_of_k(train: pd.DataFrame, k: int) -> pd.DataFrame:
+    """Keep 1 row from every k repeats of the same price: rows 1, 1 + k, 1 + 2k, ... in time order.
+
+    Repeats are checks of the same trip with the same found_at. Every price keeps at least its
+    first row, and k=1 keeps everything. For training rows only: never thin the test rows.
+    """
+    if k < 1:
+        raise ValueError(f"k must be 1 or more, not {k}")
+    repeat = train.sort_values("round_at").groupby(TRIP_KEY + ["found_at"], dropna=False).cumcount()  # 0, 1, 2, ...
+    return train[repeat.reindex(train.index) % k == 0]
+
+
 def price_change(table: pd.DataFrame) -> np.ndarray:
     """The answer the price models learn: log(future_min_price / price). 0 = no change, -0.05 = about 5% cheaper."""
     return np.log(table["future_min_price"] / table["price"]).to_numpy(dtype=float)
@@ -281,6 +301,9 @@ PRICE_METHODS: dict[str, Method] = {
     "XGBoost": xgboost,
 }
 
+# Each model trains on 1 row from every K repeats. A method that isn't listed keeps every row.
+REPEATS_K: dict[str, int] = {"Ridge": 7, "XGBoost": 1}
+
 
 def _to_dollars(table: pd.DataFrame, change: np.ndarray) -> np.ndarray:
     """Turn a predicted log change back into a price."""
@@ -304,28 +327,41 @@ def evaluate_price(
     table: pd.DataFrame,
     methods: dict[str, Method] | None = None,
     folds: list[tuple[pd.DataFrame, pd.DataFrame]] | None = None,
+    repeats_k: dict[str, int] | None = None,
 ) -> pd.DataFrame:
     """Train and grade every price method on every walk-forward fold.
 
-    Works like evaluate_buy_wait, with the same folds. Rows without a later price are left out
-    of both sides after the folds are made. Returns one line per (method, fold), in fold order.
+    Works like evaluate_buy_wait, with the same `table` (from add_targets) and the same folds.
+    After the folds are made:
+
+        1. The answers become the cheapest new price (targets.add_new_prices).
+        2. Train keeps the rows with a later price, then 1 row from every K repeats, with each
+           method's K from `repeats_k` (default REPEATS_K).
+        3. Test keeps only the rows where a new price came.
+
+    Returns one line per (method, fold), in fold order. `folds` must be made from `table`.
     """
     methods = PRICE_METHODS if methods is None else methods
     folds = walk_forward_folds(table) if folds is None else folds
+    repeats_k = REPEATS_K if repeats_k is None else repeats_k
+    answers = add_new_prices(table)
     rows = []
     for number, (train, test) in enumerate(folds, start=1):
-        train, test = train[has_future_price(train)], test[has_future_price(test)]
+        train, test = answers.loc[train.index], answers.loc[test.index]  # same rows, new answers
+        train, test = train[has_future_price(train)], test[test[NEW_PRICE_COLUMN]]
         if train.empty or test.empty:
-            raise ValueError(f"Fold {number} has no rows with a later price in train or test")
-        answers_hidden = test.drop(columns=TARGET_COLUMNS, errors="ignore")
+            raise ValueError(f"Fold {number} has no rows with a later price in train, or no new price in test")
+        answers_hidden = test.drop(columns=TARGET_COLUMNS + [NEW_PRICE_COLUMN])
         for name, method in methods.items():
+            kept = keep_one_of_k(train, repeats_k.get(name, 1))
             rows.append({
                 "method": name,
                 "fold": number,
                 "test_first": test["round_at"].min(),
                 "test_last": test["round_at"].max(),
+                "train_rows": len(kept),
                 "test_rows": len(test),
-                **score_price(test["future_min_price"], method(train, answers_hidden)),
+                **score_price(test["future_min_price"], method(kept, answers_hidden)),
             })
     return pd.DataFrame(rows)
 

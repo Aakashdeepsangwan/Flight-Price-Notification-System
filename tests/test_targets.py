@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from src.analysis.targets import TARGET_COLUMNS, add_targets, target_summary
+from src.analysis.targets import NEW_PRICE_COLUMN, TARGET_COLUMNS, add_new_prices, add_targets, target_summary
 
 DEC_1 = pd.Timestamp("2026-12-01 04:00", tz="UTC")
 
@@ -170,6 +170,53 @@ class Shape(unittest.TestCase):
         summary = target_summary(table(check(0, 400), check(2, 300), check(12, 500), END))
         self.assertEqual(summary["rows with an outcome"], 3)
         self.assertEqual(summary["Wait rows"], 1)
+
+
+class NewPrices(unittest.TestCase):
+    """add_new_prices: a repeat of the check's own price (same found_at) is not a new price."""
+
+    def test_a_repeat_does_not_count_when_a_new_price_came(self):
+        # Seen again at $400 (a repeat), then a new price of $450: the old rule says 400, the new one 450.
+        old = table(check(0, 400), check(1, 400, "2026-12-01"), check(3, 450), END)
+        self.assertEqual(old.iloc[0]["future_min_price"], 400)
+        new = add_new_prices(old)
+        self.assertEqual(new.iloc[0]["future_min_price"], 450)
+        self.assertTrue(new.iloc[0][NEW_PRICE_COLUMN])
+
+    def test_only_repeats_keep_the_old_answer(self):
+        out = add_new_prices(table(check(0, 400), check(1, 400, "2026-12-01"), END)).iloc[0]
+        self.assertEqual(out["future_min_price"], 400)
+        self.assertFalse(out[NEW_PRICE_COLUMN])
+
+    def test_nothing_seen_again_stays_empty(self):
+        out = add_new_prices(table(check(0, 400), END)).iloc[0]
+        self.assertTrue(np.isnan(out["future_min_price"]))
+        self.assertFalse(out[NEW_PRICE_COLUMN])
+
+    def test_the_other_rules_still_apply(self):
+        first = check(3, 400, "2026-11-20")
+        cases = {
+            "another trip": check(5, 300, destination="CUN"),
+            "after 7 days": check(10.1, 300),
+            "found too long ago": check(6, 300, "2026-11-25"),  # newer than Nov 20, but too old for a Dec 4 check
+        }
+        self.assertTrue(add_new_prices(table(first, check(5, 300), END)).iloc[0][NEW_PRICE_COLUMN])
+        for name, later in cases.items():
+            with self.subTest(name):
+                self.assertFalse(add_new_prices(table(first, later, END)).iloc[0][NEW_PRICE_COLUMN])
+
+    def test_unfinished_weeks_have_no_new_price(self):
+        out = add_new_prices(table(check(0, 400), check(2, 300))).iloc[0]
+        self.assertTrue(np.isnan(out["future_min_price"]))
+        self.assertFalse(out[NEW_PRICE_COLUMN])
+
+    def test_only_future_min_price_changes_and_rows_keep_their_order(self):
+        old = table(check(3, 450), check(0, 400), check(1, 400, "2026-12-01"), END).set_axis([9, 4, 7, 2])
+        new = add_new_prices(old)
+        self.assertEqual(list(new.index), [9, 4, 7, 2])
+        self.assertEqual(new.loc[4, "future_min_price"], 450)
+        same = [c for c in old.columns if c != "future_min_price"]
+        pd.testing.assert_frame_equal(new[same], old[same])
 
 
 if __name__ == "__main__":

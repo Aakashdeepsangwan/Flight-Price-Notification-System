@@ -1,6 +1,7 @@
 # The repeated price problem
 
-Data to Dec 29, 2026. **Status:** tested in memory only. `targets.py` and `supervised.py` still use the old rule.
+Data to Dec 29, 2026. **Status:** the price models use this now: `add_new_prices` in `targets.py`, and `keep_one_of_k` and `evaluate_price` in
+`supervised.py` (K = 7 for Ridge, K = 1 for XGBoost). Buy/Wait still uses the old rule.
 
 ## 1. The problem
 

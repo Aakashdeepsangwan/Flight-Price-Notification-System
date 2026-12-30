@@ -1,4 +1,4 @@
-"""Tests for src/ml/supervised.py: the grades, the 4 methods and the walk-forward evaluation."""
+"""Tests for src/ml/supervised.py: the grades, the methods and the walk-forward evaluation."""
 
 from __future__ import annotations
 
@@ -9,17 +9,23 @@ import numpy as np
 import pandas as pd
 
 from src.analysis.features import add_rolling_features, add_stateless_features, clean_and_encode
-from src.analysis.targets import TARGET_COLUMNS, add_targets
+from src.analysis.targets import NEW_PRICE_COLUMN, TARGET_COLUMNS, add_new_prices, add_targets
 from src.ml.split import walk_forward_folds
 from src.ml.supervised import (
     ALWAYS_BUY,
     METHODS,
+    NO_CHANGE,
     ROUTE_RULE,
     compare_methods,
+    compare_prices,
     evaluate_buy_wait,
+    evaluate_price,
     is_wait,
+    keep_one_of_k,
     logistic_regression,
+    no_change,
     random_forest,
+    ridge,
     route_price_rule,
     score_wait,
 )
@@ -177,6 +183,89 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(table.loc["model", f"beats {ALWAYS_BUY}"], "2/2")
         self.assertEqual(table.loc["model", f"beats {ROUTE_RULE}"], "1/2")  # won fold 1, lost fold 2
         self.assertEqual(table.loc[ALWAYS_BUY, f"beats {ALWAYS_BUY}"], "0/2")
+
+
+def with_repeats(n_days: int = 40) -> pd.DataFrame:
+    """falling_and_steady, but a new price is only found every 3rd day: each one is seen 3 times."""
+    rounds = []
+    for d in range(n_days):
+        found_day = d - d % 3
+        found = (START + timedelta(days=found_day)).strftime("%Y-%m-%d")
+        fares = []
+        for departure in [f"2027-02-{day:02d}" for day in range(1, 9)]:
+            fares.append(fare("CUN", departure, round(400 * 0.985 ** found_day, 2), found_at=found))
+            fares.append(fare("LON", departure, 900.0, found_at=found))
+        rounds.append(one_round(START + timedelta(days=d), fares))
+    features = add_stateless_features(add_rolling_features(clean_and_encode(pd.concat(rounds))))
+    return add_targets(features)
+
+
+class KeepOneOfKTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        """9 checks of one price, then 2 of the next one (the example in overview/problem.md)."""
+        cls.table = pd.DataFrame({
+            "origin": "YTO", "destination": "CUN", "trip_type": "one_way",
+            "departure_date": "2027-02-01", "return_date": "",
+            "round_at": pd.date_range("2026-12-01", periods=11, freq="D", tz="UTC"),
+            "found_at": pd.to_datetime(["2026-12-01"] * 9 + ["2026-12-10"] * 2, utc=True),
+        }, index=range(1, 12))
+
+    def test_keeps_rows_1_1_plus_k_and_so_on(self) -> None:
+        for k, expected in {1: list(range(1, 12)), 3: [1, 4, 7, 10], 7: [1, 8, 10], 100: [1, 10]}.items():
+            with self.subTest(k=k):
+                self.assertEqual(list(keep_one_of_k(self.table, k).index), expected)
+
+    def test_counts_in_time_order_and_keeps_the_row_order(self) -> None:
+        self.assertEqual(list(keep_one_of_k(self.table[::-1], 7).index), [10, 8, 1])
+
+    def test_other_trips_are_counted_separately(self) -> None:
+        other = self.table.assign(departure_date="2027-02-02").set_axis(range(21, 32))
+        self.assertEqual(list(keep_one_of_k(pd.concat([self.table, other]), 7).index), [1, 8, 10, 21, 28, 30])
+
+    def test_k_below_1_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "k must be 1 or more"):
+            keep_one_of_k(self.table, 0)
+
+
+class PriceEvaluationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = with_repeats()
+        cls.folds = walk_forward_folds(cls.table)
+        cls.methods = {NO_CHANGE: no_change, "Ridge": ridge}  # no XGBoost: it needs libomp on a Mac
+        cls.results = evaluate_price(cls.table, methods=cls.methods, folds=cls.folds)
+
+    def test_only_the_training_rows_are_thinned(self) -> None:
+        rows = self.results.pivot(index="fold", columns="method", values=["train_rows", "test_rows"])
+        self.assertTrue((rows["train_rows", "Ridge"] * 3 <= rows["train_rows", NO_CHANGE] + 32).all())
+        self.assertTrue((rows["test_rows", "Ridge"] == rows["test_rows", NO_CHANGE]).all())
+
+    def test_test_rows_all_have_a_new_price(self) -> None:
+        answers = add_new_prices(self.table)
+        for number, (_, test) in enumerate(self.folds, start=1):
+            expected = answers.loc[test.index, NEW_PRICE_COLUMN].sum()
+            self.assertTrue((self.results.loc[self.results["fold"] == number, "test_rows"] == expected).all())
+
+    def test_k_can_be_changed(self) -> None:
+        all_rows = evaluate_price(self.table, methods=self.methods, folds=self.folds, repeats_k={})
+        counts = all_rows.pivot(index="fold", columns="method", values="train_rows")
+        self.assertTrue((counts["Ridge"] == counts[NO_CHANGE]).all())
+
+    def test_methods_never_see_the_test_answers(self) -> None:
+        seen = []
+
+        def spy(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
+            seen.append(set(test.columns))
+            return test["price"].to_numpy(dtype=float)
+
+        evaluate_price(self.table, methods={"spy": spy}, folds=self.folds)
+        for columns in seen:
+            self.assertFalse(set(TARGET_COLUMNS + [NEW_PRICE_COLUMN]) & columns)
+
+    def test_ridge_beats_no_change_on_an_easy_case(self) -> None:
+        table = compare_prices(self.results)
+        self.assertLess(table.loc["Ridge", "mean"], table.loc[NO_CHANGE, "mean"])
 
 
 if __name__ == "__main__":
