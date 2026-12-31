@@ -1,0 +1,14 @@
+{
+  "routes": [],
+  "near_low": 1.05,
+  "hold_share": 0.10,
+  "expected_fall": 0.05,
+  "cooldown_days": 3,
+  "send": ["Buy now", "Price drop"],
+  "use": {
+    "random_forest": true,
+    "xgboost": true,
+    "isolation_forest": true,
+    "dbscan": true
+  }
+}

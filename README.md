@@ -7,9 +7,16 @@ Tracks flight prices via the Travelpayouts Data API, runs an ML pipeline to dete
 ## Getting Started
 
 ```bash
-pip install -r requirements.txt
-cp .env.example .env   # then fill in TRAVELPAYOUTS_TOKEN
+make install           # once: create the Python environment and install the packages
+cp .env.example .env   # once: then fill in TRAVELPAYOUTS_TOKEN and the email settings
+make test-email        # once: check the email settings
+make update            # get the newest prices
+make notify            # asks From and To, then emails you that route
 ```
+
+From and To can be any route in `config/routes.json`. Type `make` to see every command, and see
+[overview/notification.md](overview/notification.md) for how an email is put together. On a Mac,
+XGBoost also needs `brew install libomp`.
 
 Get a token from [Travelpayouts](https://www.travelpayouts.com/programs/100/tools/api) (free, self-serve, no MAU gate).
 
@@ -90,8 +97,9 @@ Flight_Price_NotificationSystem/
 │   │   └── supervised.py        # Prophet/LSTM forecast · XGBoost · RF classifier
 │   │
 │   └── notifications/
-│       └── notifier.py          # Email · Push · SMS · Slack webhook dispatcher
+│       └── notifier.py          # Asks From and To, then emails that route (or every route with --all)
 │
+├── Makefile                     # Short names for the commands: type `make`
 ├── .env.example
 ├── requirements.txt
 └── README.md
