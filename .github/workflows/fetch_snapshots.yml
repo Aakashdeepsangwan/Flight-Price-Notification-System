@@ -2,8 +2,8 @@ name: Fetch Flight Price Snapshots
 
 on:
   schedule:
-    # Runs every 6 hours at 00:00, 06:00, 12:00 and 18:00 UTC
-    - cron: "0 */6 * * *"
+    # Runs every 6 hours at 00:17, 06:17, 12:17 and 18:17 UTC
+    - cron: "17 */6 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -39,6 +39,15 @@ jobs:
         run: |
           python -m src.ingestion.scheduler --once
 
+      # If this step fails, the job goes on, so the prices are still committed. The check further down then fails.
+      - name: Save the engine's predictions
+        id: predictions
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          pip install "numpy>=2.4,<3" "scikit-learn>=1.9,<2" "xgboost>=3.2,<4"
+          python -m src.monitoring.predictions --save
+
       - name: Commit and push updated snapshots
         run: |
           git config user.name "github-actions[bot]"
@@ -51,3 +60,24 @@ jobs:
           git commit -m "chore(data): scheduled flight price snapshot ($(date -u +'%Y-%m-%d %H:%M UTC'))"
           git pull --rebase --autostash
           git push
+
+      - name: Check the prices and predictions
+        env:
+          PREDICTIONS: ${{ steps.predictions.outcome }}
+        run: |
+          python -m src.monitoring.check_run
+          if [ "$PREDICTIONS" != "success" ]; then
+            echo "::error::The predictions were not saved, see the step that saves them"
+            exit 1
+          fi
+
+      # Runs only if every step above passed. After 24 hours without a ping, healthchecks.io sends an email.
+      - name: Tell healthchecks.io that all is fine
+        env:
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+        run: |
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo "::error::The secret HEALTHCHECK_URL is missing"
+            exit 1
+          fi
+          curl -fsS -m 10 --retry 5 -o /dev/null "$HEALTHCHECK_URL"

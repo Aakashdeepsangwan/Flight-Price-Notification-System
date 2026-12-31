@@ -4,7 +4,7 @@ PYTHON := .flight_notifier/bin/python
 NOTIFIER := $(PYTHON) -m src.notifications.notifier
 
 .DEFAULT_GOAL := help
-.PHONY: help install update notify preview notify-all test-email test
+.PHONY: help install update notify preview notify-all test-email report test
 
 help:  ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(firstword $(MAKEFILE_LIST)) | awk -F ':.*## ' '{printf "  make %-11s %s\n", $$1, $$2}'
@@ -27,6 +27,9 @@ notify-all:  ## Email the new alerts of every route
 
 test-email:  ## Send a short test email, to check the mail settings
 	@$(NOTIFIER) --test
+
+report:  ## Were the predictions of the last weeks right?
+	@$(PYTHON) -m src.monitoring.predictions
 
 test:  ## Run the tests
 	$(PYTHON) -m unittest discover tests

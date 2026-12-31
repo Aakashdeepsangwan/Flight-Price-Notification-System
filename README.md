@@ -12,6 +12,7 @@ cp .env.example .env   # once: then fill in TRAVELPAYOUTS_TOKEN and the email se
 make test-email        # once: check the email settings
 make update            # get the newest prices
 make notify            # asks From and To, then emails you that route
+make report            # once a week: were the predictions right?
 ```
 
 From and To can be any route in `config/routes.json`. Type `make` to see every command, and see
@@ -96,8 +97,12 @@ Flight_Price_NotificationSystem/
 │   │   ├── unsupervised.py      # K-Means, Isolation Forest, DBSCAN
 │   │   └── supervised.py        # Prophet/LSTM forecast · XGBoost · RF classifier
 │   │
-│   └── notifications/
-│       └── notifier.py          # Asks From and To, then emails that route (or every route with --all)
+│   ├── notifications/
+│   │   └── notifier.py          # Asks From and To, then emails that route (or every route with --all)
+│   │
+│   └── monitoring/
+│       ├── check_run.py         # Fails the GitHub job when a collection looks wrong
+│       └── predictions.py       # Saves the engine's answers, and reports if the old ones were right
 │
 ├── Makefile                     # Short names for the commands: type `make`
 ├── .env.example
